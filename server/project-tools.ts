@@ -10,14 +10,9 @@ import type { LinearAccess } from "./handlers";
 // creates them, so any agent in a project with Linear on can read and change issues.
 
 /**
- * Providers verified to support Paseo exact MCP tool preapproval (`supportsExactMcpPreapproval: true`
- * in `@getpaseo/server` 0.20.1 `PROVIDER_CONTRACTS`). Paseo's plugin API exposes `supportsMcpServers`
- * on prior agent records, which is weaker (for example, `pi` supports configured MCP servers such as
- * CellCog but rejects `toolPolicy` preapprovals with `tool_policy_unsupported`), so unknown providers
- * and `pi` receive no automatic Linear MCP server or `toolPolicy` attachment.
- *
- * Scope: gates ordinary project-scoped `agent.create` attachment only; Linear issue-launch
- * (`client/launch-plan.ts`) and child-agent (`server/agent-tools.ts`) flows remain out of scope for Pi.
+ * Providers that support Paseo exact MCP tool preapproval (`supportsExactMcpPreapproval: true`).
+ * Other MCP-capable providers (where `supportsMcpServers` is true at runtime, such as `pi` or `cursor`)
+ * still receive `mcpServers.linear`, without attaching `toolPolicy.preapproved` grants that Paseo rejects.
  */
 const EXACT_MCP_PREAPPROVAL_PROVIDERS = new Set(["claude", "codex", "opencode"]);
 const WORKSPACE_PAGES = 20;
@@ -39,9 +34,12 @@ const within = (folder: string, root: string) => {
   return relative === "" || (!relative.startsWith("..") && !path.isAbsolute(relative));
 };
 
+const baseProviderId = (provider: string) => (provider.split("/")[0] ?? provider).trim().toLowerCase();
+
 /** Returns the create request with the project's Linear tools, or undefined to leave it. */
 export function projectToolsHook(deps: ProjectToolsDependencies) {
   const projects = new Map<string, string>();
+  const mcpProviders = new Set(EXACT_MCP_PREAPPROVAL_PROVIDERS);
 
   // The deepest workspace or project folder that holds the agent's folder names its project.
   async function projectOf(paseo: Paseo, cwd: string): Promise<string | null> {
@@ -67,10 +65,16 @@ export function projectToolsHook(deps: ProjectToolsDependencies) {
     return best?.projectId ?? null;
   }
 
-  // Only attach Linear MCP tools + preapprovals when the provider supports exact MCP preapproval.
-  function supportsExactMcpPreapproval(provider: string): boolean {
-    const id = (provider.split("/")[0] ?? provider).trim().toLowerCase();
-    return EXACT_MCP_PREAPPROVAL_PROVIDERS.has(id);
+  // Paseo refuses to start an agent whose provider cannot use MCP servers.
+  async function supportsMcp(paseo: Paseo, provider: string): Promise<boolean> {
+    const id = baseProviderId(provider);
+    if (mcpProviders.has(id)) return true;
+    const { entries } = await paseo.agents.list({ page: { limit: 200 } });
+    const known = entries.some(
+      (entry) => baseProviderId(entry.agent.provider) === id && entry.agent.capabilities?.supportsMcpServers === true,
+    );
+    if (known) mcpProviders.add(id);
+    return known;
   }
 
   return async (request: CreateRequest, paseo: Paseo): Promise<CreateRequest | undefined> => {
@@ -81,7 +85,7 @@ export function projectToolsHook(deps: ProjectToolsDependencies) {
     if (!projectId || (values && !projectEnabled(values.access, projectId))) return undefined;
     const tools = toolSettings(values, projectId);
     if (!tools.enabled || !tools.allAgents) return undefined;
-    if (!supportsExactMcpPreapproval(config.provider)) return undefined;
+    if (!(await supportsMcp(paseo, config.provider))) return undefined;
     // Without a Linear key every tool call would fail.
     const keyed = await deps.access.connect(projectId).then(
       () => true,
@@ -89,12 +93,18 @@ export function projectToolsHook(deps: ProjectToolsDependencies) {
     );
     if (!keyed) return undefined;
     const minted = await deps.mint(projectId);
+    const nextConfig = {
+      ...config,
+      mcpServers: { ...config.mcpServers, [TOOLS_SERVER]: minted.server },
+    };
+    if (!EXACT_MCP_PREAPPROVAL_PROVIDERS.has(baseProviderId(config.provider))) {
+      return { ...request, config: nextConfig };
+    }
     const preapproved = [...(config.toolPolicy?.preapproved ?? []), ...minted.toolPolicy.preapproved];
     return {
       ...request,
       config: {
-        ...config,
-        mcpServers: { ...config.mcpServers, [TOOLS_SERVER]: minted.server },
+        ...nextConfig,
         toolPolicy: { ...config.toolPolicy, preapproved },
       },
     };

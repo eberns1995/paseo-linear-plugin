@@ -79,14 +79,17 @@ describe("Linear tools for every agent of a project", () => {
     expect(await setup({}, false).add(request(), fakePaseo().paseo)).toBeUndefined();
   });
 
-  it("adds Linear tools only for verified exact-preapproval providers", async () => {
+  it("adds Linear MCP for MCP-capable providers and attaches toolPolicy only when exact preapproval is supported", async () => {
     const { add, paseo, mint } = setup();
     expect(await add(request({ provider: "mock" }), paseo)).toBeUndefined();
     expect(await add(request({ provider: "unknown" }), paseo)).toBeUndefined();
-    // Prior cursor agent reported supportsMcpServers=true, which does not imply exact preapproval.
-    expect(await add(request({ provider: "cursor" }), paseo)).toBeUndefined();
     expect(await add(request({ provider: "pi" }), paseo)).toBeUndefined();
     expect(mint).not.toHaveBeenCalled();
+
+    // Prior cursor agent reported supportsMcpServers=true without exact tool preapproval.
+    const cursorNext = await add(request({ provider: "cursor" }), paseo);
+    expect(cursorNext?.config.mcpServers?.linear).toEqual(minted.server);
+    expect(cursorNext?.config.toolPolicy).toBeUndefined();
 
     for (const provider of ["claude", "codex", "opencode", "claude/sonnet"]) {
       const next = await add(request({ provider }), paseo);
@@ -95,7 +98,7 @@ describe("Linear tools for every agent of a project", () => {
     }
   });
 
-  it("keeps first and subsequent Pi launches consistent even after an agent reports supportsMcpServers", async () => {
+  it("attaches Linear MCP to Pi without toolPolicy once Pi reports supportsMcpServers", async () => {
     const agents = vi.fn(async () => ({
       entries: [] as Array<{ agent: { provider: string; capabilities: { supportsMcpServers: boolean } } }>,
     }));
@@ -104,30 +107,47 @@ describe("Linear tools for every agent of a project", () => {
 
     // Launch 1: 0 prior Pi agents -> no automatic Linear MCP server or toolPolicy attached.
     expect(await add(request({ provider: "pi" }), paseo)).toBeUndefined();
+    expect(mint).not.toHaveBeenCalled();
 
     // Simulate Pi Launch 1 persisting capabilities.supportsMcpServers = true.
     agents.mockResolvedValueOnce({
       entries: [{ agent: { provider: "pi", capabilities: { supportsMcpServers: true } } }],
     });
 
-    // Launch 2+: must still omit Linear MCP server and toolPolicy instead of failing with tool_policy_unsupported.
-    expect(await add(request({ provider: "pi" }), paseo)).toBeUndefined();
-    expect(await add(request({ provider: "pi/openrouter" }), paseo)).toBeUndefined();
-    expect(mint).not.toHaveBeenCalled();
+    // Launch 2+: keeps mcpServers.linear access while omitting toolPolicy.preapproved.
+    const next = await add(request({ provider: "pi" }), paseo);
+    expect(next?.config.mcpServers?.linear).toEqual(minted.server);
+    expect(next?.config.toolPolicy).toBeUndefined();
+
+    const subNext = await add(request({ provider: "pi/openrouter" }), paseo);
+    expect(subNext?.config.mcpServers?.linear).toEqual(minted.server);
+    expect(subNext?.config.toolPolicy).toBeUndefined();
+    expect(mint).toHaveBeenCalledTimes(2);
   });
 
   it("preserves caller-supplied MCP servers and explicit toolPolicy unchanged", async () => {
-    const { add, paseo, mint } = setup();
-    const cellcog = { type: "stdio" as const, command: "cellcog" };
-    const explicitPolicy = { preapproved: [{ kind: "mcp" as const, server: "cellcog", tool: "cellcog_get_result" }] };
-    const piReq = request({ provider: "pi", mcpServers: { cellcog }, toolPolicy: explicitPolicy });
+    const agents = vi.fn(async () => ({
+      entries: [] as Array<{ agent: { provider: string; capabilities: { supportsMcpServers: boolean } } }>,
+    }));
+    const { add, paseo: basePaseo, mint } = setup();
+    const paseo = { ...basePaseo, agents: { list: agents } } as unknown as Paseo;
+    const docsServer = { type: "stdio" as const, command: "docs-mcp" };
+    const explicitPolicy = { preapproved: [{ kind: "mcp" as const, server: "docs", tool: "search_docs" }] };
+    const piReq = request({ provider: "pi", mcpServers: { docs: docsServer }, toolPolicy: explicitPolicy });
 
-    // Returning undefined leaves Pi's configured MCP servers and any explicit caller toolPolicy untouched
-    // so Paseo still enforces/rejects explicit unsupported policies normally.
+    // Before supportsMcpServers: leaves request untouched so Paseo enforces explicit policies normally.
     expect(await add(piReq, paseo)).toBeUndefined();
-    expect(piReq.config.mcpServers).toEqual({ cellcog });
+    expect(piReq.config.mcpServers).toEqual({ docs: docsServer });
     expect(piReq.config.toolPolicy).toEqual(explicitPolicy);
     expect(mint).not.toHaveBeenCalled();
+
+    // After supportsMcpServers: attaches mcpServers.linear while preserving caller mcpServers and explicit toolPolicy.
+    agents.mockResolvedValueOnce({
+      entries: [{ agent: { provider: "pi", capabilities: { supportsMcpServers: true } } }],
+    });
+    const next = await add(piReq, paseo);
+    expect(next?.config.mcpServers).toEqual({ docs: docsServer, linear: minted.server });
+    expect(next?.config.toolPolicy).toEqual(explicitPolicy);
   });
 });
 
