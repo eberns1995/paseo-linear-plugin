@@ -9,8 +9,12 @@ import type { LinearAccess } from "./handlers";
 // Agents that did not start from an issue get the Linear tools of their project when Paseo
 // creates them, so any agent in a project with Linear on can read and change issues.
 
-/** Built-in providers that use MCP servers. Others count once one of their agents reports it. */
-const MCP_PROVIDERS = ["claude", "codex", "opencode"];
+/**
+ * Providers that support Paseo exact MCP tool preapproval (`supportsExactMcpPreapproval: true`).
+ * Other MCP-capable providers (where `supportsMcpServers` is true at runtime, such as `pi` or `cursor`)
+ * still receive `mcpServers.linear`, without attaching `toolPolicy.preapproved` grants that Paseo rejects.
+ */
+const EXACT_MCP_PREAPPROVAL_PROVIDERS = new Set(["claude", "codex", "opencode"]);
 const WORKSPACE_PAGES = 20;
 
 export type CreateRequest = PluginBeforeRequests["agent.create"];
@@ -30,10 +34,12 @@ const within = (folder: string, root: string) => {
   return relative === "" || (!relative.startsWith("..") && !path.isAbsolute(relative));
 };
 
+const baseProviderId = (provider: string) => (provider.split("/")[0] ?? provider).trim().toLowerCase();
+
 /** Returns the create request with the project's Linear tools, or undefined to leave it. */
 export function projectToolsHook(deps: ProjectToolsDependencies) {
   const projects = new Map<string, string>();
-  const mcpProviders = new Set(MCP_PROVIDERS);
+  const mcpProviders = new Set(EXACT_MCP_PREAPPROVAL_PROVIDERS);
 
   // The deepest workspace or project folder that holds the agent's folder names its project.
   async function projectOf(paseo: Paseo, cwd: string): Promise<string | null> {
@@ -61,10 +67,12 @@ export function projectToolsHook(deps: ProjectToolsDependencies) {
 
   // Paseo refuses to start an agent whose provider cannot use MCP servers.
   async function supportsMcp(paseo: Paseo, provider: string): Promise<boolean> {
-    const id = provider.split("/")[0] ?? provider;
+    const id = baseProviderId(provider);
     if (mcpProviders.has(id)) return true;
     const { entries } = await paseo.agents.list({ page: { limit: 200 } });
-    const known = entries.some((entry) => entry.agent.provider === id && entry.agent.capabilities?.supportsMcpServers === true);
+    const known = entries.some(
+      (entry) => baseProviderId(entry.agent.provider) === id && entry.agent.capabilities?.supportsMcpServers === true,
+    );
     if (known) mcpProviders.add(id);
     return known;
   }
@@ -85,12 +93,18 @@ export function projectToolsHook(deps: ProjectToolsDependencies) {
     );
     if (!keyed) return undefined;
     const minted = await deps.mint(projectId);
+    const nextConfig = {
+      ...config,
+      mcpServers: { ...config.mcpServers, [TOOLS_SERVER]: minted.server },
+    };
+    if (!EXACT_MCP_PREAPPROVAL_PROVIDERS.has(baseProviderId(config.provider))) {
+      return { ...request, config: nextConfig };
+    }
     const preapproved = [...(config.toolPolicy?.preapproved ?? []), ...minted.toolPolicy.preapproved];
     return {
       ...request,
       config: {
-        ...config,
-        mcpServers: { ...config.mcpServers, [TOOLS_SERVER]: minted.server },
+        ...nextConfig,
         toolPolicy: { ...config.toolPolicy, preapproved },
       },
     };
