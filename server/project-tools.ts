@@ -9,8 +9,17 @@ import type { LinearAccess } from "./handlers";
 // Agents that did not start from an issue get the Linear tools of their project when Paseo
 // creates them, so any agent in a project with Linear on can read and change issues.
 
-/** Built-in providers that use MCP servers. Others count once one of their agents reports it. */
-const MCP_PROVIDERS = ["claude", "codex", "opencode"];
+/**
+ * Providers verified to support Paseo exact MCP tool preapproval (`supportsExactMcpPreapproval: true`
+ * in `@getpaseo/server` 0.20.1 `PROVIDER_CONTRACTS`). Paseo's plugin API exposes `supportsMcpServers`
+ * on prior agent records, which is weaker (for example, `pi` supports configured MCP servers such as
+ * CellCog but rejects `toolPolicy` preapprovals with `tool_policy_unsupported`), so unknown providers
+ * and `pi` receive no automatic Linear MCP server or `toolPolicy` attachment.
+ *
+ * Scope: gates ordinary project-scoped `agent.create` attachment only; Linear issue-launch
+ * (`client/launch-plan.ts`) and child-agent (`server/agent-tools.ts`) flows remain out of scope for Pi.
+ */
+const EXACT_MCP_PREAPPROVAL_PROVIDERS = new Set(["claude", "codex", "opencode"]);
 const WORKSPACE_PAGES = 20;
 
 export type CreateRequest = PluginBeforeRequests["agent.create"];
@@ -33,7 +42,6 @@ const within = (folder: string, root: string) => {
 /** Returns the create request with the project's Linear tools, or undefined to leave it. */
 export function projectToolsHook(deps: ProjectToolsDependencies) {
   const projects = new Map<string, string>();
-  const mcpProviders = new Set(MCP_PROVIDERS);
 
   // The deepest workspace or project folder that holds the agent's folder names its project.
   async function projectOf(paseo: Paseo, cwd: string): Promise<string | null> {
@@ -59,14 +67,10 @@ export function projectToolsHook(deps: ProjectToolsDependencies) {
     return best?.projectId ?? null;
   }
 
-  // Paseo refuses to start an agent whose provider cannot use MCP servers.
-  async function supportsMcp(paseo: Paseo, provider: string): Promise<boolean> {
-    const id = provider.split("/")[0] ?? provider;
-    if (mcpProviders.has(id)) return true;
-    const { entries } = await paseo.agents.list({ page: { limit: 200 } });
-    const known = entries.some((entry) => entry.agent.provider === id && entry.agent.capabilities?.supportsMcpServers === true);
-    if (known) mcpProviders.add(id);
-    return known;
+  // Only attach Linear MCP tools + preapprovals when the provider supports exact MCP preapproval.
+  function supportsExactMcpPreapproval(provider: string): boolean {
+    const id = (provider.split("/")[0] ?? provider).trim().toLowerCase();
+    return EXACT_MCP_PREAPPROVAL_PROVIDERS.has(id);
   }
 
   return async (request: CreateRequest, paseo: Paseo): Promise<CreateRequest | undefined> => {
@@ -77,7 +81,7 @@ export function projectToolsHook(deps: ProjectToolsDependencies) {
     if (!projectId || (values && !projectEnabled(values.access, projectId))) return undefined;
     const tools = toolSettings(values, projectId);
     if (!tools.enabled || !tools.allAgents) return undefined;
-    if (!(await supportsMcp(paseo, config.provider))) return undefined;
+    if (!supportsExactMcpPreapproval(config.provider)) return undefined;
     // Without a Linear key every tool call would fail.
     const keyed = await deps.access.connect(projectId).then(
       () => true,
